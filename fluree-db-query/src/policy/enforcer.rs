@@ -144,7 +144,8 @@ impl QueryPolicyEnforcer {
         }
 
         // Create executor using the GRAPH's snapshot/overlay/to_t (not ctx-level!)
-        let executor = QueryPolicyExecutor::with_overlay(snapshot, overlay, to_t);
+        let executor =
+            QueryPolicyExecutor::with_overlay(snapshot, overlay, to_t).with_graph_id(g_id);
         let classes = self
             .subject_classes(GraphDbRef::new(snapshot, g_id, overlay, to_t), &flakes)
             .await?;
@@ -213,7 +214,8 @@ impl QueryPolicyEnforcer {
         }
 
         // Create executor using the GRAPH's snapshot/overlay/to_t
-        let executor = QueryPolicyExecutor::with_overlay(snapshot, overlay, to_t);
+        let executor =
+            QueryPolicyExecutor::with_overlay(snapshot, overlay, to_t).with_graph_id(g_id);
         let classes = self
             .subject_classes(
                 GraphDbRef::new(snapshot, g_id, overlay, to_t),
