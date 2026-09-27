@@ -38,6 +38,8 @@ mod it_legacy_store;
 mod it_lifecycle_housekeeping;
 #[path = "it_merge.rs"]
 mod it_merge;
+#[path = "it_merge_graph_delta_collision.rs"]
+mod it_merge_graph_delta_collision;
 #[path = "it_merge_preview.rs"]
 mod it_merge_preview;
 #[path = "it_named_graph_conflict_retractions.rs"]
