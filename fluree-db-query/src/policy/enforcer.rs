@@ -587,4 +587,248 @@ mod tests {
             PredicateCoverage::Covered
         );
     }
+
+    /// Facts under a content version, so the class lookups made over them are
+    /// shared through the context's cache — the path a ledger's real novelty
+    /// takes, and the one a cross-ledger collision would have to go through.
+    struct Versioned(Unversioned, u64);
+
+    impl Versioned {
+        fn new(flakes: Vec<Flake>) -> Self {
+            Self(
+                Unversioned::new(flakes),
+                fluree_db_core::overlay::next_overlay_content_version(),
+            )
+        }
+    }
+
+    impl OverlayProvider for Versioned {
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+        fn epoch(&self) -> u64 {
+            1
+        }
+        fn content_version(&self) -> Option<u64> {
+            Some(self.1)
+        }
+        fn for_each_overlay_flake(
+            &self,
+            g: GraphId,
+            index: IndexType,
+            first: Option<&Flake>,
+            rhs: Option<&Flake>,
+            leftmost: bool,
+            to_t: i64,
+            cb: &mut dyn FnMut(&Flake),
+        ) {
+            self.0
+                .for_each_overlay_flake(g, index, first, rhs, leftmost, to_t, cb);
+        }
+    }
+
+    fn snapshot(ledger_id: &str) -> LedgerSnapshot {
+        let mut snapshot = LedgerSnapshot::genesis(ledger_id);
+        for (code, iri) in [
+            (3, "http://www.w3.org/1999/02/22-rdf-syntax-ns#"),
+            (100, "http://example.org/"),
+        ] {
+            let _ = snapshot.insert_namespace_code(code, iri.to_string());
+        }
+        snapshot
+    }
+
+    fn typed(subject: &str, class: &str) -> Flake {
+        Flake::new(
+            ex(subject),
+            Sid::new(3, "type"),
+            FlakeValue::Ref(ex(class)),
+            Sid::new(1, "id"),
+            1,
+            true,
+            None,
+        )
+    }
+
+    fn secret(subject: &str) -> Flake {
+        Flake::new(
+            ex(subject),
+            ex("secret"),
+            FlakeValue::String("hash".into()),
+            Sid::new(2, "string"),
+            1,
+            true,
+            None,
+        )
+    }
+
+    fn on_class(id: &str, value: PolicyValue, required: bool, class: &str) -> PolicyRestriction {
+        PolicyRestriction {
+            id: id.into(),
+            target_mode: TargetMode::OnClass,
+            targets: HashSet::new(),
+            action: PolicyAction::View,
+            verbs: None,
+            value,
+            required,
+            message: None,
+            class_policy: true,
+            for_classes: [ex(class)].into_iter().collect(),
+            class_check_needed: true,
+        }
+    }
+
+    /// Both `Key` and `Note` use `secret`, so a view set's class rule on either
+    /// is expanded onto `secret` with a class check — the decision under test.
+    fn view_with_classes_using_secret(
+        rules: Vec<PolicyRestriction>,
+        default_allow: bool,
+    ) -> QueryPolicyEnforcer {
+        let uses_secret = |class: &str| fluree_db_core::ClassStatEntry {
+            class_sid: ex(class),
+            count: 1,
+            properties: vec![fluree_db_core::ClassPropertyUsage {
+                property_sid: ex("secret"),
+                datatypes: Vec::new(),
+                langs: Vec::new(),
+                ref_classes: Vec::new(),
+            }],
+        };
+        let stats = fluree_db_core::IndexStats {
+            classes: Some(vec![uses_secret("Key"), uses_secret("Note")]),
+            ..Default::default()
+        };
+        let view = build_policy_set(rules, Some(&stats), PolicyAction::View, None);
+        let wrapper = PolicyWrapper::new(
+            view,
+            PolicySet::default(),
+            false,
+            default_allow,
+            HashMap::new(),
+        );
+        QueryPolicyEnforcer::new(Arc::new(PolicyContext::new(wrapper, None)))
+    }
+
+    /// The shape a master key has: everything allowed, instances of `Key`
+    /// denied.
+    fn allow_all_but_keys() -> QueryPolicyEnforcer {
+        let allow = PolicyRestriction {
+            target_mode: TargetMode::Default,
+            value: PolicyValue::Allow,
+            class_policy: false,
+            for_classes: HashSet::new(),
+            class_check_needed: false,
+            ..on_class("allow", PolicyValue::Allow, false, "Key")
+        };
+        view_with_classes_using_secret(
+            vec![allow, on_class("no-keys", PolicyValue::Deny, true, "Key")],
+            false,
+        )
+    }
+
+    /// Nothing populated the class cache before this filter ran. The filter
+    /// once read that miss as "no classes", so the class deny never applied and
+    /// the key's secret came back under the allow; every caller had to
+    /// populate first, under the same state, and one that did not failed open.
+    #[tokio::test]
+    async fn a_class_deny_applies_when_nothing_populated_the_cache() {
+        let overlay = Versioned::new(vec![typed("key1", "Key"), typed("note1", "Note")]);
+
+        let kept = allow_all_but_keys()
+            .filter_flakes_for_graph(
+                &snapshot("test:main"),
+                0,
+                &overlay,
+                1,
+                &Tracker::disabled(),
+                vec![secret("key1"), secret("note1")],
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(
+            kept,
+            vec![secret("note1")],
+            "the key's flake got past the deny"
+        );
+    }
+
+    /// A dataset attaches one context to every view in it, so classes cached
+    /// from one ledger must not answer for the same `Sid` at the same `t` in
+    /// another. Ledger A's `key1` is a `Note` and ledger B's is a `Key`: were
+    /// the cache keyed on graph, `t` and `Sid` alone, B's lookup would be
+    /// skipped as already resolved and its secret read under A's classes.
+    /// What tells them apart now is the state each reads — their overlays'
+    /// content versions, which are unique across the process.
+    ///
+    /// A's subject is typed because an untyped one is never cached, and would
+    /// leave nothing to collide with.
+    #[tokio::test]
+    async fn a_subject_cached_from_one_ledger_does_not_answer_for_another() {
+        let enforcer = allow_all_but_keys();
+
+        let from_a = enforcer
+            .filter_flakes_for_graph(
+                &snapshot("a:main"),
+                0,
+                &Versioned::new(vec![typed("key1", "Note")]),
+                1,
+                &Tracker::disabled(),
+                vec![secret("key1")],
+            )
+            .await
+            .unwrap();
+        assert_eq!(from_a.len(), 1, "ledger A's key1 is a Note, not a Key");
+
+        let from_b = enforcer
+            .filter_flakes_for_graph(
+                &snapshot("b:main"),
+                0,
+                &Versioned::new(vec![typed("key1", "Key")]),
+                1,
+                &Tracker::disabled(),
+                vec![secret("key1")],
+            )
+            .await
+            .unwrap();
+        assert!(from_b.is_empty(), "ledger B's key got past the deny");
+    }
+
+    /// The same collision through a grant rather than a deny: under
+    /// default-deny with only `Note` allowed, ledger A caches `shared` as a
+    /// `Note`, and ledger B's `shared` — a `Key` — must not be shown under A's
+    /// classes.
+    #[tokio::test]
+    async fn a_class_grant_in_one_ledger_does_not_reach_another() {
+        let enforcer = view_with_classes_using_secret(
+            vec![on_class("notes", PolicyValue::Allow, false, "Note")],
+            false,
+        );
+
+        let from_a = enforcer
+            .filter_flakes_for_graph(
+                &snapshot("a:main"),
+                0,
+                &Versioned::new(vec![typed("shared", "Note")]),
+                1,
+                &Tracker::disabled(),
+                vec![secret("shared")],
+            )
+            .await
+            .unwrap();
+        assert_eq!(from_a.len(), 1, "ledger A's note is granted");
+
+        let from_b = enforcer
+            .filter_flakes_for_graph(
+                &snapshot("b:main"),
+                0,
+                &Versioned::new(vec![typed("shared", "Key")]),
+                1,
+                &Tracker::disabled(),
+                vec![secret("shared")],
+            )
+            .await
+            .unwrap();
+        assert!(from_b.is_empty(), "ledger B's key was shown as A's note");
+    }
 }
