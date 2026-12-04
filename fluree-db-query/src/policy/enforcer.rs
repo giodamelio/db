@@ -19,15 +19,16 @@ use std::sync::Arc;
 /// (see [`PolicySet::covers_predicate`](fluree_db_policy::PolicySet::covers_predicate)).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PredicateCoverage {
-    /// A view restriction may apply to flakes with this predicate, or a deny
-    /// default meets a schema predicate (whose schema flakes stay visible); the
+    /// Whether a flake with this predicate is visible depends on the flake, or
+    /// a deny meets a schema predicate (whose schema flakes stay visible); the
     /// per-flake filtered scan fallback is required.
     Covered,
-    /// No restriction can apply and the effective default is allow — every flake
-    /// with this predicate is visible, so a fast path may run unfiltered.
+    /// Every flake with this predicate is visible, whatever its subject or
+    /// object — no rule reaches it and the default is allow, or only
+    /// unconditional allows do — so a fast path may run unfiltered.
     UncoveredAllow,
-    /// No restriction can apply and the effective default is deny — every flake
-    /// with this predicate is hidden, so the result for it is empty.
+    /// Every flake with this predicate is hidden, so the result for it is
+    /// empty.
     UncoveredDeny,
 }
 
@@ -81,21 +82,30 @@ impl QueryPolicyEnforcer {
     /// [`ExecutionContext::allow_unfiltered`](crate::context::ExecutionContext::allow_unfiltered)
     /// before reaching here, so the root arm is only a defensive fallback (it
     /// forces the filtered path, which is correct — just slower — for root).
-    pub fn classify_view_predicate(&self, predicate: &Sid) -> PredicateCoverage {
+    ///
+    /// Beyond predicates no rule reaches, a predicate is settled when only
+    /// unconditional untargeted rules reach it
+    /// ([`PolicySet::static_decision_for_predicate`](fluree_db_policy::PolicySet::static_decision_for_predicate)).
+    /// Not while policy is being tracked: the counters report the rules that
+    /// ran, so only a predicate no rule reaches may skip running them.
+    pub fn classify_view_predicate(&self, predicate: &Sid, tracker: &Tracker) -> PredicateCoverage {
         let wrapper = self.policy.wrapper();
         if wrapper.is_root() {
             return PredicateCoverage::Covered;
         }
-        if self.policy.view_set().covers_predicate(predicate) {
-            PredicateCoverage::Covered
-        } else if wrapper.default_allow() {
-            PredicateCoverage::UncoveredAllow
-        } else if is_schema_predicate(predicate) {
-            // Schema flakes stay visible under a deny default; filter rather
-            // than fold to empty.
-            PredicateCoverage::Covered
+        let view = self.policy.view_set();
+        let verdict = if tracker.tracks_policy() {
+            (!view.covers_predicate(predicate)).then(|| wrapper.default_allow())
         } else {
-            PredicateCoverage::UncoveredDeny
+            view.static_decision_for_predicate(predicate, wrapper.default_allow())
+        };
+        match verdict {
+            None => PredicateCoverage::Covered,
+            Some(true) => PredicateCoverage::UncoveredAllow,
+            // Schema flakes stay visible under a deny; filter rather than
+            // fold to empty.
+            Some(false) if is_schema_predicate(predicate) => PredicateCoverage::Covered,
+            Some(false) => PredicateCoverage::UncoveredDeny,
         }
     }
 
@@ -146,23 +156,30 @@ impl QueryPolicyEnforcer {
         // Create executor using the GRAPH's snapshot/overlay/to_t (not ctx-level!)
         let executor =
             QueryPolicyExecutor::with_overlay(snapshot, overlay, to_t).with_graph_id(g_id);
+        let verdicts = self.static_verdicts(&flakes, tracker);
         let classes = self
-            .subject_classes(GraphDbRef::new(snapshot, g_id, overlay, to_t), &flakes)
+            .subject_classes(
+                GraphDbRef::new(snapshot, g_id, overlay, to_t),
+                &flakes,
+                &verdicts,
+            )
             .await?;
 
         let mut result = Vec::with_capacity(flakes.len());
 
-        for flake in flakes {
-            // A term names its triple even under a schema predicate, so it is
-            // checked before the schema exemption.
+        for (flake, verdict) in flakes.into_iter().zip(verdicts) {
+            if verdict == Some(false) {
+                continue;
+            }
+            // A term names its triple even under a schema predicate or a
+            // predicate its rules settle, so it is checked before either.
             if !self
                 .term_visible(&classes, &flake.o, &executor, tracker)
                 .await?
             {
                 continue;
             }
-            // Schema flakes always allowed
-            if is_schema_flake(&flake.p, &flake.o) {
+            if verdict == Some(true) || is_schema_flake(&flake.p, &flake.o) {
                 result.push(flake);
                 continue;
             }
@@ -220,6 +237,7 @@ impl QueryPolicyEnforcer {
             .subject_classes(
                 GraphDbRef::new(snapshot, g_id, overlay, to_t),
                 std::slice::from_ref(flake),
+                &[None],
             )
             .await?;
         // Before the schema exemption: a term names its triple under any predicate.
@@ -277,11 +295,40 @@ impl QueryPolicyEnforcer {
         Ok(true)
     }
 
+    /// Each flake's decision where its predicate alone settles it, and `None`
+    /// where it has to be evaluated. A triple term in a settled flake's object
+    /// still has to be checked.
+    ///
+    /// Decided once per predicate in the batch, since a scan batch is usually
+    /// one predicate. Not used while policy is being tracked: the per-policy
+    /// counters report the rules that ran, and a decision taken without
+    /// running them would change what a tracked query says about itself.
+    fn static_verdicts(&self, flakes: &[Flake], tracker: &Tracker) -> Vec<Option<bool>> {
+        if tracker.tracks_policy() {
+            return vec![None; flakes.len()];
+        }
+        let view = self.policy.view_set();
+        let default_allow = self.policy.wrapper().default_allow();
+        let mut by_predicate: Vec<(&Sid, Option<bool>)> = Vec::new();
+        flakes
+            .iter()
+            .map(|flake| {
+                if let Some((_, verdict)) = by_predicate.iter().find(|(p, _)| **p == flake.p) {
+                    return *verdict;
+                }
+                let verdict = view.static_decision_for_predicate(&flake.p, default_allow);
+                by_predicate.push((&flake.p, verdict));
+                verdict
+            })
+            .collect()
+    }
+
     /// Resolve, under the state they read with, the classes of every subject
-    /// the checks of `flakes` read: each non-schema flake's, and those of the
-    /// triple terms among their objects, which `term_visible` checks like any
-    /// flake subject. Callers need no prefetch: a miss reads as no classes, so
-    /// the check resolves its own.
+    /// the checks of `flakes` read: each non-schema flake's whose predicate
+    /// does not settle it (`verdicts`, one per flake), and those of the triple
+    /// terms among the objects of every flake not already denied, which
+    /// `term_visible` checks like any flake subject. Callers need no prefetch:
+    /// a miss reads as no classes, so the check resolves its own.
     ///
     /// A state shared with nothing keeps its lookups in a map of this call's
     /// own: in the context's cache they would be entries no later check
@@ -290,22 +337,28 @@ impl QueryPolicyEnforcer {
         &self,
         db: GraphDbRef<'_>,
         flakes: &[Flake],
+        verdicts: &[Option<bool>],
     ) -> Result<SubjectClasses> {
         if !self.policy.wrapper().has_class_policies() {
             return Ok(SubjectClasses::Local(HashMap::new()));
         }
-        let subjects = flakes.iter().flat_map(|flake| {
-            let terms = std::iter::successors(Some(&flake.o), |object| match object {
-                FlakeValue::TripleTerm(term) => Some(&term.o),
-                _ => None,
-            })
-            .filter_map(|object| match object {
-                FlakeValue::TripleTerm(term) => Some(&term.s),
-                _ => None,
+        let subjects = flakes
+            .iter()
+            .zip(verdicts)
+            .filter(|(_, verdict)| **verdict != Some(false))
+            .flat_map(|(flake, verdict)| {
+                let terms = std::iter::successors(Some(&flake.o), |object| match object {
+                    FlakeValue::TripleTerm(term) => Some(&term.o),
+                    _ => None,
+                })
+                .filter_map(|object| match object {
+                    FlakeValue::TripleTerm(term) => Some(&term.s),
+                    _ => None,
+                });
+                let own =
+                    (verdict.is_none() && !is_schema_flake(&flake.p, &flake.o)).then_some(&flake.s);
+                own.into_iter().chain(terms)
             });
-            let own = (!is_schema_flake(&flake.p, &flake.o)).then_some(&flake.s);
-            own.into_iter().chain(terms)
-        });
         let state = ClassState::of(db);
         if state.is_shared() {
             let mut uncached = self.policy.retain_uncached_iter(&state, subjects);
@@ -554,7 +607,7 @@ mod tests {
                 HashMap::new(),
             );
             QueryPolicyEnforcer::new(Arc::new(PolicyContext::new(wrapper, None)))
-                .classify_view_predicate(p)
+                .classify_view_predicate(p, &Tracker::disabled())
         };
         let on_ssn = || vec![restriction(TargetMode::OnProperty, ex("ssn"))];
 
@@ -830,5 +883,58 @@ mod tests {
             .await
             .unwrap();
         assert!(from_b.is_empty(), "ledger B's key was shown as A's note");
+    }
+
+    /// Under the master shape, `ex:about` is reached only by the untargeted
+    /// allow, so it is settled without evaluating, and the scan lanes keep
+    /// their cursor for it. A flake of it whose object is a triple term still
+    /// shows the triple it names: one naming a key's secret is hidden, one
+    /// naming a note's is not.
+    #[tokio::test]
+    async fn a_settled_predicate_still_hides_a_term_naming_a_hidden_triple() {
+        let enforcer = allow_all_but_keys();
+        let about = ex("about");
+        assert_eq!(
+            enforcer.classify_view_predicate(&about, &Tracker::disabled()),
+            PredicateCoverage::UncoveredAllow
+        );
+        assert_eq!(
+            enforcer.classify_view_predicate(&ex("secret"), &Tracker::disabled()),
+            PredicateCoverage::Covered,
+            "the class deny reaches `secret`"
+        );
+
+        let naming = |of: &str| {
+            let named = secret(of);
+            Flake::new(
+                ex("note1"),
+                about.clone(),
+                FlakeValue::TripleTerm(Box::new(fluree_db_core::TripleTermValue {
+                    s: named.s,
+                    p: named.p,
+                    o: named.o,
+                    dt: named.dt,
+                    lang: None,
+                })),
+                Sid::new(1, "id"),
+                1,
+                true,
+                None,
+            )
+        };
+        let overlay = Versioned::new(vec![typed("key1", "Key"), typed("note1", "Note")]);
+        let kept = enforcer
+            .filter_flakes_for_graph(
+                &snapshot("test:main"),
+                0,
+                &overlay,
+                1,
+                &Tracker::disabled(),
+                vec![naming("key1"), naming("note1")],
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(kept, vec![naming("note1")], "a term showed a key's secret");
     }
 }
