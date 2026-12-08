@@ -45,7 +45,7 @@ s2 = "0.0.12"
 
 # GeoRust ecosystem for WKT parsing and exact predicates
 geo = "0.29"
-geo-types = "0.7"
+geo-types = "0.7.20"
 wkt = { version = "0.11", features = ["geo-types"] }
 
 # Fast hash map

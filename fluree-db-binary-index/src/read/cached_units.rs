@@ -160,7 +160,7 @@ impl Epochs {
         }
         if let Ok(since) = self
             .since
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |s| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |s| {
                 (s >= period).then_some(s % period)
             })
         {
@@ -194,7 +194,7 @@ impl Aging {
             let shift = (now - seen).min(63);
             let _ = self
                 .value
-                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| Some(v >> shift));
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |v| Some(v >> shift));
         }
     }
 

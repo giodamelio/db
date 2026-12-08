@@ -233,7 +233,7 @@ impl QueryCancellation {
         if let Some(inner) = &self.inner {
             let _ = inner
                 .allocated
-                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
                     Some(cur.saturating_sub(bytes))
                 });
         }

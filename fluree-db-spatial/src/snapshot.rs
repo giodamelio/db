@@ -914,9 +914,10 @@ pub(crate) fn min_distance_to_geometry(lat: f64, lng: f64, geom: &Geometry<f64>)
                 return 0.0;
             }
             // Distance to the three edges
-            let d1 = min_distance_to_segment(lat, lng, tri.0.y, tri.0.x, tri.1.y, tri.1.x);
-            let d2 = min_distance_to_segment(lat, lng, tri.1.y, tri.1.x, tri.2.y, tri.2.x);
-            let d3 = min_distance_to_segment(lat, lng, tri.2.y, tri.2.x, tri.0.y, tri.0.x);
+            let (a, b, c) = (tri.v1(), tri.v2(), tri.v3());
+            let d1 = min_distance_to_segment(lat, lng, a.y, a.x, b.y, b.x);
+            let d2 = min_distance_to_segment(lat, lng, b.y, b.x, c.y, c.x);
+            let d3 = min_distance_to_segment(lat, lng, c.y, c.x, a.y, a.x);
             d1.min(d2).min(d3)
         }
         Geometry::Rect(rect) => {
