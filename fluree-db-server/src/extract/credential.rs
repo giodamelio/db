@@ -91,6 +91,7 @@ fn is_sparql_update_content_type(content_type: &str) -> bool {
 }
 
 /// Check if content-type indicates JWT
+#[cfg(feature = "credential")]
 fn is_jwt_content_type(content_type: &str) -> bool {
     mime_type_matches(content_type, "application/jwt", None)
 }

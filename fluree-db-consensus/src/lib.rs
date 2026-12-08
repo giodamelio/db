@@ -22,6 +22,12 @@
 //! [`TransactionRequest`]; submissions sharing a key collapse to a single
 //! outcome. Callers who don't need those guarantees may omit the key.
 
+// Boxing `LocalCommitter`'s submission as a `dyn Future + Send` proves the
+// whole parse → stage → policy → commit future `Send`, which is deeper than the
+// default 128. Nightly reports that as `recursion_depth_exceeding_limit`
+// (rust-lang/rust#159228), on its way to an error.
+#![recursion_limit = "256"]
+
 pub mod caching;
 // Moved to `fluree-raft-core`; re-exported so
 // `fluree_db_consensus::http::is_hop_by_hop` keeps resolving for

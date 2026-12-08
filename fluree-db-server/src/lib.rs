@@ -25,6 +25,12 @@
 //! }
 //! ```
 
+// Proving a handler's future `Send` walks the whole transact pipeline, which
+// is deeper than the default 128. Nightly reports that as
+// `recursion_depth_exceeding_limit` (rust-lang/rust#159228), on its way to an
+// error.
+#![recursion_limit = "256"]
+
 #[cfg(feature = "bolt")]
 pub mod bolt;
 pub mod config;
